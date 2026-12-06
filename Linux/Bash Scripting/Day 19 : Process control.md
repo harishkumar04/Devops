@@ -73,6 +73,74 @@ For instantaneous usage, top.
 ```
 %MEM = RSS / total physical RAM × 100
 ```
+A process using 400 MB on a 4 GB box shows 10%.
+
+`The trap:` shared libraries such as libc are loaded into RAM once, but every process that uses them counts those pages in its own RSS.
+
+`Analogy:` one library book on a shelf, with 50 students each saying "this book is in my bag". If you add up everyone's bags, you count one book 50 times.
+
+`Example on a 4 GB machine:` 50 processes each show RSS = 100 MB, of which 60 MB is the shared libc. Summing RSS gives 50 × 100 = 5,000 MB, which is more than the 4,000 MB of RAM. The real total is closer to 50 × 40 MB + 60 MB = 2,060 MB. So summing the %MEM column can go past 100%, and that isn't a bug.
+
+For a fair per-process number, use `PSS (proportional set size)`, which splits each shared page evenly among the processes sharing it:
+
+```bash
+grep Pss /proc/1234/smaps_rollup
+free -h        # the true machine-wide total
+```
+
+```bash
+# Sample output
+
+Pss:               41200 kB
+Pss_Dirty:         33100 kB
+Pss_Anon:          32800 kB
+Pss_File:           8300 kB
+Pss_Shmem:           100 kB
+```
+
+- `Pss` is this process's fair share of RAM: about 41 MB. This is the main line.
+- `Pss_Anon`is heap and stack memory, which is private to the process. A leak shows up here.
+- `Pss_File` is memory backed by files, such as libraries and the binary itself. Part of it is shared.
+- `Pss_Shmem` is explicit shared memory.
+- `Pss_Dirty` is the part of the share that has been modified.
+
+#### Worked example
+
+A process has RSS = 100 MB, of which 60 MB is shared libc used by 50 processes and 40 MB is its own private data.
+
+RSS counts all 100 MB.
+PSS = 40 + (60 ÷ 50) = 41.2 MB.
+Add up 50 such processes: RSS gives 5,000 MB, which is wrong. PSS gives about 2,060 MB, which matches reality.
+
+PSS works like splitting a shared Netflix bill evenly, while RSS makes everyone claim the whole bill.
+
+#### How does a process gets memory
+
+This is concept is the foundation to understand before going to understand what is RSS and VSZ. When we run a program the kernel doesn't just hand it the raw RAM. It gives it a `virtual address space` — a private map of addresses the process can use. Think of it like giving someone a blueprint of a 10-floor building before the building is even constructed. 
+
+#### How it works
+
+- Memory is cut into pages, usually 4 KB each. The kernel maps whole pages, not single bytes.
+- Each process has its own page table. It lists "virtual page → physical page" or "not mapped yet."
+- A hardware unit in the CPU (the MMU) does the translation on every memory access, so it's fast.
+- When a process touches a page that has no physical RAM behind it yet, the CPU raises a page fault. The kernel grabs a free physical page, fills in the page table, and the program carries on without noticing. This is lazy allocation, and it takes only microseconds.
+
+The process thinks it has all that memory. The kernel actually builds the rooms (physical RAM pages) only when the process walks into them for the first time. This is called demand paging.
+
+```
+Process's view (virtual):          Kernel's reality (physical RAM):
+┌─────────────────────┐            ┌─────────────────────┐
+│ 0x0000 - 0xFFFF     │            │ page A  ← mapped    │
+│ [text/code]  ✓mapped│──────────► │ page B  ← mapped    │
+│ [heap]       ✓mapped│──────────► │ page C  ← mapped    │
+│ [reserved]   ✗never │   no RAM   │                     │
+│   touched           │   given    │                     │
+│ [stack]      ✓mapped│──────────► │ page D  ← mapped    │
+└─────────────────────┘            └─────────────────────┘
+```
+
+- VSZ is the entire left column: everything reserved or mapped, touched or not.
+- RSS is only the right column: pages physically present in RAM right now.
 
 #### What is RSS
 
@@ -80,11 +148,223 @@ RSS — resident set size, "the RAM bill".
 
 The resident set is the set of process's memory pages physically present in the RAM right now. Everything else it might 'own' is either swapped out, on disk, or never touched.
 
+- It is raised by the First write / read of page
+- It is lowered when the kernel evicts to swap under memory pressure.
+- It can be used to track everything else other than what VSZ is useful for.
+
+#### What is VSZ
+
+VSZ stands for the `Virtual size`
+
+What goes into it:
+
+```python
+  VSZ includes:
+  ├── code (the binary itself)
+  ├── loaded shared libraries (.so / .dylib)
+  ├── heap — including memory malloc'd but never written to
+  ├── stack space per thread (Linux reserves 8MB per thread by
+  default)
+  ├── mmap'd files — even if only 1 byte was read
+  └── any reserved-but-untouched regions
+```
+
+- Useful only for reservation/thread leaks.
+- What lowers it: Almost nothing
+- What raises it: malloc(), nmap(), thread spawn
+
+| Moment | What happened | VSZ | RSS |
+|---|---|---|---|
+| Program starts | Code and libraries mapped | ~10 MB | ~5 MB |
+| After asking for 1 GB | Kernel reserves addresses only, no RAM given | ~1,034 MB | ~5 MB |
+| After writing 100 MB | 25,600 page faults, 25,600 real pages assigned | ~1,034 MB | ~105 MB |
+| Process exits | All pages returned | gone | gone |
+
+VSZ jumped by 1 GB the moment the program asked, but RSS only grew as pages were actually touched. This is why a Java or Node process can show a huge VSZ while using little real memory. VSZ alone tells you very little about memory pressure, so look at RSS.
+
+#### Heap Leak(RSS) and Thread Leak(VSZ)
+
+##### Heap vs Thread
+
+First, lets understand what is Heap and Thread. Like when i started this i had a doubt like a thread is using a memory right which is heap so what is the difference between them. So here it is...
+
+Think of a process's memory as having two main areas. The heap is the big shared storage room. Whenever your program says "I need space for this object or list", it takes a chunk from the heap, and it's supposed to give it back when done. A heap leak means it keeps taking chunks and never returns them, so real memory fills up. That's why RSS climbs.
+
+A thread is a separate worker inside the same process, running code alongside the others. Each worker gets its own small private desk, called a stack, for temporary stuff like local variables. Linux reserves about 8 megabytes of address space for each desk, but a sleeping thread barely puts anything on it. So a thread leak, where threads keep getting created and never end, grows the reservation, which is VSZ, but real RAM, which is RSS, barely moves.
+
+`Example:`
+
+Let's say you are watching a process
+
+```bash
+watch -n 10 'ps -p 1234 -o pid=,rss=,vsz='
+# Sizes are in KB, so 45200 is about 45 MB
+```
+##### Heap memory leak: RSS climbs, VSZ stays flat
+
+`Analogy:` a hotel where guests check in and never check out. Every new guest takes a real, occupied room. The building has the same number of rooms on paper (VSZ), but the occupied count (RSS) keeps rising until there is nowhere left.
+
+In code, the program allocates memory (malloc, new, appending to a list) and forgets to free it. Nothing is cleaned up, so the memory is held forever.
+
+```
+ 1234  45200   312440   ← t=0
+ 1234  52300   312440   ← t=10s
+ 1234  61800   312440   ← t=20s
+ 1234  87900   312440   ← t=40s
+```
+
+`How to read it:`
+
+- RSS(2nd column) is rising steadily, so the process keeps touching new pages.
+- VSZ is flat, no new address space is being reserved. The process fills a heap it already set aside. This is common with Java, where -Xmx reserves the heap up front.
+- Test: restart the process. If RSS drops back to ~45 MB and then climbs again, the problem is inside the process, not the OS.
+
+`Two honest caveats the dummy numbers hide:`
+
+- In many real programs VSZ also creeps up slowly, because the allocator asks the kernel for more address space as the heap grows. "VSZ flat" is the textbook case, not a guarantee.
+- RSS rising isn't always a leak. A cache also grows RSS, but it levels off. A leak keeps climbing with no plateau.
+
+##### Thread leak: VSZ climbs, RSS barely moves
+
+`Analogy:` a company that keeps hiring employees and books each one an 8 MB office, but the employees just sit idle. The bookings (VSZ) go up fast, while the number of people actually using space (RSS) stays tiny.
+
+Every new thread gets its own stack, a private scratch area. Linux typically reserves 8 MB of address space for it, but only the pages the thread really uses become RSS. A sleeping thread uses almost none.
+
+```bash
+ 1234  45200   312440   ← t=0
+ 1234  47100   394440   ← t=10s   (+82,000 KB ≈ 80 MB)
+ 1234  48300   476440   ← t=20s
+ 1234  49100   558440   ← t=30s
+```
+That is about 10 threads × 8 MB = 80 MB of VSZ per step, while RSS only inches up. Java threads default to roughly 1 MB, so the step size varies by language.
+
+`How to count threads:`
+
+```bash
+ps -o nlwp= -p 1234          # nlwp = number of threads
+ls /proc/1234/task | wc -l   # same answer
+```
+
+**If that count keeps rising, something creates threads and never ends them. The usual fix is a thread pool with a fixed size.**
 
 
-  Caveat: shared memory (shared libraries) is counted in every
-  process's RSS that maps it, so summing %MEM across processes
-  can exceed 100%. Don't sum RSS column-wise and panic.
+
+#### Summary of RSS vs VSZ
+
+##### Hotel analogy
+- Virtual memory is the blueprint. The architect hands you a plan of a 1,000-room hotel with room numbers on it. You can see all 1,000 rooms on paper.
+
+- Physical memory is the rooms actually built. Construction only happens when a guest walks up to a door. If you never visit room 742, it never gets built.
+
+- The page table is the front desk. It's a ledger saying "blueprint room 17 is really building room 203."
+
+##### Mapping this to the terms you saw:
+
+- VSZ (virtual size) is the whole blueprint: every address the process has reserved, used or not.
+
+- RSS (resident set size) is the rooms that really got built, meaning the pages currently sitting in physical RAM.
+
+
+##### VSZ vs RSS
+
+| | VSZ (Virtual Size) | RSS (Resident Set Size) |
+|---|---|---|
+| What it counts | All virtual addresses the process has reserved or mapped | Only pages currently in physical RAM |
+| Includes untouched memory? | Yes | No |
+| Includes swapped-out pages? | Yes | No |
+| Includes shared libs (e.g. libc)? | Yes | Yes, in full, so summing RSS across processes overcounts |
+| Grows when | The process calls `malloc` / `mmap` (reserves space) | The process actually reads or writes pages (page fault) |
+| Useful for | Seeing address-space footprint | Seeing real RAM usage; what the OOM killer looks at |
+| Check with | `ps -o vsz` (KB) | `ps -o rss` (KB) |
+
+- VSZ is "what the process claimed": a reservation on paper, so it is mostly noise. It matters mainly for spotting reservation or thread leaks.
+- RSS is "what it actually uses in RAM right now": this is the number to watch. The OOM killer ranks victims mainly by this kind of real usage, which is why a process with huge VSZ and small RSS is usually safe.
+
+| | Heap leak | Thread leak |
+|---|---|---|
+| RSS | Climbs steadily | Almost flat |
+| VSZ | Flat (or slowly creeping) | Climbs fast in big steps |
+| Analogy | Guests never check out | Offices booked, nobody in them |
+| What's wrong | Memory allocated, never freed | Threads created, never finished |
+| Confirm with | Restart and watch RSS regrow | `ps -o nlwp` thread count rising |
+| Danger | OOM killer fires when RAM runs out | Hits thread or address-space limits, "can't create thread" errors |
+
+#### OOM Killer
+
+When RAM and swap run out, the kernel has to free something or the whole machine freezes, so it picks a process and kills it. Think of a lifeboat that's overloaded: someone has to get off, and the kernel chooses the passenger taking up the most room. It gives every process a score called `oom_score`, based mainly on how much real memory it uses, which is roughly its `RSS`. The `biggest score loses`. That's why VSZ doesn't matter here: a process with huge reserved space but small RSS is safe, while one with big RSS is the target. You can see the `score in /proc`, in a file called `oom_score`, under the `process ID`.
+
+##### What is Swap?
+
+Swap is a chunk of disk the kernel treats as emergency overflow RAM. When memory gets tight, it moves pages nobody has touched lately out to disk, which frees real RAM for active work. Think of a desk that's full: swap is a filing cabinet next to it, where you stash papers you aren't using right now. It doesn't fix a leak, because the leaking process keeps growing. What it does is buy time: the machine slows down instead of killing something instantly, so your monitoring can alert you before anything dies. The catch is that disk is far slower than RAM, so a heavily swapping server crawls.
+
+```bash
+free -h            # shows RAM and Swap totals
+swapon --show      # lists swap devices/files
+```
+
+##### How to check the OOM score?
+
+For a process ID, say 1234, run cat /proc/1234/oom_score to see its score. A higher number means it's more likely to be killed. You can also run `cat /proc/1234/oom_score_adj`, which is a `manual nudge from minus 1000 to plus 1000`. `Minus 1000 makes a process effectively unkillable, and positive values make it a more likely victim`. 
+
+```
+oom_score = (RSS + swap used + page tables) / (total RAM + total swap) * 1000
+            + oom_score_adj          (then clamped to 0..1000)
+```
+
+- The scale is 0 to 1000. A process holding about half the machine's memory scores about 500.
+- The number means nothing alone. It is only a **ranking**: the highest score is killed first.
+- It is driven by **RSS**, not VSZ. A huge reservation with small RSS is safe.
+
+##### What is the OOM score adj?
+
+It's a dial you set yourself, from minus 1000 to plus 1000, and it gets added to the score. Set it to minus 1000 and the process is never killed, whichis useful for something critical like your database or the SSH daemon. Set it to a positive number, like 500, and you're volunteering that process as a sacrifice, say for a disposable batch job. Kubernetes uses exactly this: it sets different adjustments for guaranteed, burstable and best-effort pods, which is why best-effort pods die first on a memory-starved node.
+
+To see which process is the biggest candidate right now, you can sort by RSS with ps aux, sorted by memory.
+
+```bash
+ps -eo pid,rss,comm --sort=-rss | head
+ps aux --sort=-rss | head -n 6
+
+# the score (higher = killed first)
+cat /proc/1234/oom_score
+
+# the manual adjustment (-1000 to +1000)
+cat /proc/1234/oom_score_adj
+echo -500 | sudo tee /proc/1234/oom_score_adj # temporary lost on restart
+
+docker run --oom-score-adj=-500 myimage
+```
+
+###### How this useful Kubernetes
+
+You can't set it directly. The kubelet derives it from the pod's QoS class:
+
+| QoS class | oom_score_adj | Fate |
+|---|---|---|
+| Guaranteed (requests = limits) | -997 | killed last |
+| Burstable | between 2 and 999 (bigger request = lower value) | middle |
+| BestEffort (no requests/limits) | 1000 | killed first |
+
+A container that exceeds its own memory limit is killed by its cgroup, not by the node-wide OOM killer. It shows as `OOMKilled` with exit code 137 (128 + signal 9).
+
+###### Permanent: systemd service
+
+Edit the unit file (or `sudo systemctl edit myapp`):
+
+```ini
+[Service]
+OOMScoreAdjust=-900
+```
+
+##### How and when Linux checks it
+
+- There is no polling daemon. The check is event-driven.
+- When the kernel can't find a free page, it first drops page cache and uses swap. If that still isn't enough, it calls the OOM killer (`out_of_memory()` in the kernel source).
+- It scores every eligible process, picks the highest, kills it, and logs the kill to the kernel log.
+
+
+
+
 # 1. Signals
   
 A signal is a small notification the kernel delivers to a process. Despite the name, the kill command doesn't only "kill" — it sends signals. Different signals mean different things.
