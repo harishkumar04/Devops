@@ -363,14 +363,16 @@ OOMScoreAdjust=-900
 - It scores every eligible process, picks the highest, kills it, and logs the kill to the kernel log.
 
 
-
-
-# 1. Signals
+# Signals
   
 A signal is a small notification the kernel delivers to a process. Despite the name, the kill command doesn't only "kill" — it sends signals. Different signals mean different things.
 
 ```bash
 kill -l        # list every signal your system knows
+kill 1234          # send SIGTERM to PID 1234 (needs a numeric PID)
+kill -9 1234       # send SIGKILL — last resort
+pkill -f myscript  # find processes by name/pattern and signal them, no PID needed
+pgrep -f myscript  # same matching, but just prints PIDs (no signal)
 ```
 
 The ones you must know cold:
@@ -386,3 +388,147 @@ The ones you must know cold:
 | SIGQUIT   | 3      | Quit + dump core                               | Yes |
 | SIGCHLD   | 17     | "A child of yours just died" (sent to parent) | Yes |
 | SIGUSR1/2 | 10/12  | User-defined, app-specific                    | Yes |
+
+
+## The production rule: TERM, wait, then KILL.
+
+```bash
+kill 1234                     # polite request
+sleep 5
+if kill -0 1234 2>/dev/null; then
+   echo "still alive, escalating" >&2
+   kill -9 1234
+fi
+```
+
+## The pre-flight check: kill -0
+
+kill -0 <pid> sends no signal at all — it only checks "does this process exist, and can I signal it?" and reports via exit code. This is the standard way to check aliveness:
+
+- Exit 0 → process exists and is yours to signal
+- Exit non-zero → it's gone (or not yours)
+
+## pgrep vs pkill
+
+pgrep finds PIDs by pattern and prints them. pkill finds the same PIDs and sends them a signal (SIGTERM by default). They share the same matching flags.
+
+```bash
+pgrep nginx          # prints: 812 813 814
+pkill nginx          # same as: kill $(pgrep nginx)
+```
+
+pkill is safer than kill $(pgrep nginx)
+
+| Code | Meaning                       |
+|------|-------------------------------|
+| 0    | At least one process matched  |
+| 1    | No match                      |
+| 2    | Bad syntax                    |
+
+## Different flags
+
+### -f: match the full command line
+
+By default, matching is against the process name only.
+
+```bash
+# Two processes running:
+#   python3 backup.sh --verbose
+#   python3 cleanup.py
+
+pgrep python3                     # both (name is "python3")
+pgrep backup                      # nothing: "backup" isn't the process name
+pgrep -f backup                   # finds it: matches the full cmdline
+pgrep -f "backup.sh --verbose"    # even more specific
+```
+
+`Trap:` pkill -f matches `any process whose command line contains the pattern`. That includes the shell running your own command. pkill -f "backup.sh" inside ssh host 'pkill -f backup.sh' can kill the ssh session's own shell, because backup.sh appears in its command line. A common workaround is the bracket trick: pkill -f "[b]ackup.sh". The regex matches the target but not its own text.
+
+##### The `pkill -f` Bracket Trick
+
+**Problem:** `pkill -f` matches the full command line, including the shell that launched it.
+
+Example:
+```bash
+ssh host 'pkill -f backup.sh; echo done'
+````
+
+On host, sshd starts a shell to run your string:
+
+```bash
+PID 900   bash -c pkill -f backup.sh; echo done     ← the wrapper shell
+PID 901   pkill -f backup.sh                         ← pkill itself
+PID 450   python3 backup.sh                          ← the real target
+```
+
+The shell command also contains `backup.sh`, so `pkill` may kill its own wrapper shell, causing SSH to disconnect before `echo done` executes.
+
+###### **Solution: Use the Bracket Trick**
+
+```
+pkill -f '[b]ackup.sh'
+```
+
+- `[b]` is a regex character class that matches `b`.
+- The actual script `python3 backup.sh` matches.
+- The wrapper shell contains the literal `[b]`, so it does not match.
+
+### **Remote execution**
+
+```
+ssh host 'pkill -f "[b]ackup.sh"; echo done'
+```
+
+**Key takeaway:** The bracket trick prevents `pkill -f` from matching its own command's wrapper shell.
+
+| Process       | Command line text             | Contains `backup.sh`? | Matches `[b]ackup.sh`? |
+|---------------|-------------------------------|-----------------------|------------------------|
+| Real script   | `python3 backup.sh`           | Yes                   | Yes                    |
+| Wrapper shell | `bash -c pkill -f [b]ackup.sh` | No (contains `[b]`)   | No                    |
+
+### -a flag
+
+Use pgrep -a to see what you're matching. It prints the PID plus the full command line:
+
+```bash
+pgrep -af backup
+# 4521 python3 /home/harish/backup.sh --verbose
+```
+
+### -x: exact name match
+
+Without -x, the pattern is a regex substring match.
+
+```bash
+# Running: nginx, nginx_exporter, nginx-prometheus
+pkill nginx      # kills ALL THREE (monitoring dies with the web server)
+pkill -x nginx   # kills only the process named exactly "nginx"
+```
+
+### -u user: restrict by owner
+
+```bash
+pkill -u harish node        # only harish's node processes
+pgrep -u harish -a python3  # list only harish's pythons
+```
+
+## Various state of process and signal handling them
+
+| STAT | Meaning              | Can any signal kill it? | Fix                       |
+|------|----------------------|-------------------------|---------------------------|
+| R/S  | Running/sleeping     | Yes                     | kill, then kill -9        |
+| Z    | Zombie               | No (already dead)       | Fix or kill the parent    |
+| D    | Uninterruptible I/O  | No (until I/O returns)  | Fix storage or network    |
+
+### Uninterruptible sleep (state D)
+
+The process is blocked in a kernel I/O call (a dead NFS mount, a hung disk, a failing SAN). The kernel only delivers signals when the process returns from that call, and it's stuck inside it.
+
+```bash
+PID   STAT  WCHAN
+7788  D     nfs_wait_bit_killable
+```
+
+- Signals queue up but aren't delivered until the I/O returns.
+- Fix the I/O path, not the process. Restore the NFS server or network, unmount (umount -f or umount -l), or fix the disk.
+- Many D-state processes with a rising load average and low CPU usage is the classic sign of storage trouble.
