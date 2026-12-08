@@ -335,7 +335,7 @@ echo -500 | sudo tee /proc/1234/oom_score_adj # temporary lost on restart
 docker run --oom-score-adj=-500 myimage
 ```
 
-###### How this useful Kubernetes
+###### How this is useful in Kubernetes
 
 You can't set it directly. The kubelet derives it from the pod's QoS class:
 
@@ -532,3 +532,144 @@ PID   STAT  WCHAN
 - Signals queue up but aren't delivered until the I/O returns.
 - Fix the I/O path, not the process. Restore the NFS server or network, unmount (umount -f or umount -l), or fix the disk.
 - Many D-state processes with a rising load average and low CPU usage is the classic sign of storage trouble.
+
+
+## What `kill -0` Does
+
+`kill -0` sends **no signal**. It only checks whether a process exists and whether you have permission to signal it.
+
+The kernel performs two checks:
+
+1. Does the PID exist? If not, returns `ESRCH` (No such process).
+2. Do you have permission to signal it? If not, returns `EPERM` (Operation not permitted).
+3. If both checks pass, returns exit code `0`.
+
+The shell converts both failures into exit code `1`.
+
+### The Two Failures Look the Same
+
+```bash
+kill -0 999999
+# No such process → exit 1 (process is dead)
+
+kill -0 1
+# Operation not permitted → exit 1 (process exists, but you lack permission)
+```
+
+Only the error message differs. Therefore, `if kill -0 "$pid"` treats both cases as failure.
+
+### When This Becomes a Problem
+
+Suppose a root-owned daemon is running, but your script runs as a normal user:
+
+```bash
+pid=$(pgrep -x sshd | head -1)
+
+if kill -0 "$pid" 2>/dev/null; then
+    echo "alive"
+else
+    echo "dead"   # WRONG: process may be alive but permission is denied
+fi
+```
+
+This can happen when:
+- Nagios checks a root-owned PostgreSQL service.
+- A CI user checks a process started using `sudo`.
+- A normal user monitors another user's process.
+
+For your own processes (especially PIDs obtained using `$!`), `kill -0` is generally reliable because permission issues are unlikely.
+
+### Fixes When Process Ownership Might Differ
+
+**1. Use `ps -p`**
+
+```bash
+if ps -p "$pid" >/dev/null 2>&1; then
+    echo "alive"
+fi
+```
+
+**2. Check `/proc` (Linux only)**
+
+```bash
+[ -d "/proc/$pid" ] && echo "alive"
+```
+
+**3. Use `pgrep` for name-based checks**
+
+```bash
+pgrep -x sshd >/dev/null && echo "sshd running"
+```
+
+**4. Run as root (when appropriate)**
+
+Root can signal processes owned by other users, avoiding most `EPERM` issues.
+
+### Which Method Should You Use?
+
+| Situation | Use |
+|---|---|
+| Your own child process or `$!` | `kill -0 "$pid"` |
+| Another user's process | `ps -p "$pid"` or `pgrep` |
+| Linux-only script | `[ -d "/proc/$pid" ]` |
+
+## Zombies Pass `kill -0`
+
+A zombie is a process that has already exited, but its parent hasn't collected its exit status using `wait()`.
+
+Its PID entry still exists in the process table, so `kill -0` succeeds.
+
+Example:
+
+```bash
+# Create a zombie process
+python3 -c 'import os,time; pid=os.fork(); os._exit(0) if pid == 0 else time.sleep(60)' &
+```
+
+Check the process:
+
+```bash
+kill -0 "$!" && echo "kill -0 says alive"
+
+ps -o pid,stat,cmd -p "$!"
+```
+
+Example output:
+
+```text
+PID   STAT  CMD
+4521  Z     [python3] <defunct>
+```
+
+`Z` means zombie.
+
+### Check Whether a Process Is Actually Running
+
+```bash
+state=$(ps -o stat= -p "$pid")
+
+if [[ -n "$state" && "$state" != Z* ]]; then
+    echo "running"
+else
+    echo "dead or zombie"
+fi
+```
+
+**Key Takeaways**
+
+- `kill -0` sends no signal; it checks process existence and signal permissions.
+- Exit code `1` can mean either the process is dead or permission is denied.
+- `ps -p` and `/proc` can help check process existence without signal permission.
+- Zombies can pass `kill -0` because their PID entry still exists.
+- To fix a zombie, fix the parent process so it collects the child's exit status using `wait()`.
+
+**Remember:** `kill -0` answers "Does this PID entry exist and can I signal it?" It does not guarantee that the process is actually running.
+
+#  What "hung" actually means
+
+A process that has run for a long time isn't necessarily hung. Your database has been up for 200 days and is healthy. So before your killer script touches anything, you need a definition of hung that doesn't murder legitimate long-running services.
+
+The practical production definition is a combination:
+
+1. Runtime exceeds a threshold (e.g. more than 30 minutes), AND
+2. It's the kind of process that shouldn't run that long — backups, one-off jobs, cron-launched scripts, migrations
